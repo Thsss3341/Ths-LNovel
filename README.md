@@ -68,6 +68,9 @@ Japanese light novels translated into Simplified Chinese.
   you're logged in with, by group (默认书架 or 第1–5组书架, like the site's 选择分组 menu). The app
   shows both filters at once, so the plugin uses whichever of **分类** and **我的书架** you changed
   last; choose **不看书架** to go back to the 分类 list.
+- **Ongoing or finished only:** the **状态** filter (连载中 / 已完结) narrows any 分类 list or
+  bookshelf group to novels the site marks as ongoing or finished, keeping the list's own order
+  (e.g. 热门轻小说 stays sorted by popularity).
 - **Chapters by volume (卷)**, with illustrations.
 - **Search in Simplified Chinese** (e.g. 无职转生); the site's titles are simplified. wenku8 allows
   one search every 5 seconds.

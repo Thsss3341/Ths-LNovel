@@ -18,6 +18,14 @@ const BOOKCASE = 'bookcase.php';
 const SHELF_OFF = 'off';
 const LAST_FILTERS_KEY = 'lastListFilters';
 type ListChoice = { list: string; shelf: string; useShelf: boolean };
+// List cards end their info line with the status, e.g.
+// "更新:2026-07-13/字数:157K/连载中" or ".../已完结/已动画化".
+type NovelStatusFilter = '' | 'ongoing' | 'completed';
+const statusOf = (text: string): NovelStatusFilter =>
+  /已完结|已完成/.test(text) ? 'completed' : /连载/.test(text) ? 'ongoing' : '';
+// With a status filter, a page can hold no matching novels; up to this many
+// pages are read for one load before giving up.
+const STATUS_PAGES_PER_LOAD = 8;
 // The page wenku8 redirects to when the session isn't logged in.
 const LOGIN_PAGE_MARK = 'name="password"';
 // Used when a 429 carries no Retry-After header.
@@ -582,7 +590,7 @@ class Wenku8Plugin implements Plugin.PluginBase {
   name = '轻小说文库';
   icon = 'src/cn/wenku8/icon.png';
   site = 'https://www.wenku8.net';
-  version = '1.5.0';
+  version = '1.6.0';
 
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://www.wenku8.net/' },
@@ -704,11 +712,16 @@ class Wenku8Plugin implements Plugin.PluginBase {
 
   /** Parses the novel cards shared by toplist.php, articlelist.php and search.php. */
   private parseNovelList($: CheerioAPI, pageNo: number): Plugin.NovelItem[] {
+    return this.parseCards($, pageNo).map(card => card.novel);
+  }
+
+  /** The page's novel cards with the status each one shows. */
+  private parseCards($: CheerioAPI, pageNo: number) {
     const pageStats = $('#pagestats').text().split('/');
     const lastPage = parseInt(pageStats[1], 10);
     if (lastPage && pageNo > lastPage) return [];
 
-    const novels: Plugin.NovelItem[] = [];
+    const novels: { novel: Plugin.NovelItem; status: NovelStatusFilter }[] = [];
     const seen = new Set<string>();
     $('#content a[href*="/book/"]').each((_, el) => {
       const link = $(el);
@@ -730,13 +743,19 @@ class Wenku8Plugin implements Plugin.PluginBase {
 
       seen.add(aid);
       novels.push({
-        name,
-        path: `/book/${aid}.htm`,
-        cover: cover ? this.toHttps(cover) : this.coverUrl(aid),
+        novel: {
+          name,
+          path: `/book/${aid}.htm`,
+          cover: cover ? this.toHttps(cover) : this.coverUrl(aid),
+        },
+        status: statusOf(card.text()),
       });
     });
     return novels;
   }
+
+  /** Where the status-filtered list continues on the site (see popularNovels). */
+  private statusCursor?: { key: string; nextPage: number };
 
   async popularNovels(
     pageNo: number,
@@ -757,6 +776,7 @@ class Wenku8Plugin implements Plugin.PluginBase {
       filters.list.value,
       filters.shelf.value,
     );
+    const status = filters.status.value as NovelStatusFilter;
     if (useShelf) {
       // A whole bookshelf group is on one page.
       if (pageNo > 1) return [];
@@ -765,13 +785,35 @@ class Wenku8Plugin implements Plugin.PluginBase {
           `${this.site}/modules/article/${BOOKCASE}` +
             (shelf === SHELF_OFF || shelf === '' ? '' : `?classid=${shelf}`),
         ),
+        status,
       );
     }
     const separator = list.includes('?') ? '&' : '?';
-    const $ = await this.fetchPage(
-      `${this.site}/modules/article/${list}${separator}page=${pageNo}`,
-    );
-    return this.parseNovelList($, pageNo);
+    const listPage = (page: number) =>
+      `${this.site}/modules/article/${list}${separator}page=${page}`;
+    if (!status) {
+      return this.parseNovelList(
+        await this.fetchPage(listPage(pageNo)),
+        pageNo,
+      );
+    }
+
+    // The status filter keeps the list's own order and drops the other
+    // novels. The app asks for pages 1, 2, 3...; each load continues on the
+    // site where the last one stopped and skips pages with no match.
+    const key = `${list}|${status}`;
+    if (pageNo === 1 || this.statusCursor?.key !== key) {
+      this.statusCursor = { key, nextPage: 1 };
+    }
+    const cursor = this.statusCursor;
+    for (let i = 0; i < STATUS_PAGES_PER_LOAD; i++) {
+      const page = cursor.nextPage++;
+      const cards = this.parseCards(await this.fetchPage(listPage(page)), page);
+      if (!cards.length) return [];
+      const matches = cards.filter(card => card.status === status);
+      if (matches.length) return matches.map(card => card.novel);
+    }
+    return [];
   }
 
   /**
@@ -812,7 +854,10 @@ class Wenku8Plugin implements Plugin.PluginBase {
    * readbookcase.php?aid=<novel>&bid=<shelf entry>, and the latest chapter
    * and bookmark to the same page with a cid as well.
    */
-  private parseBookcase($: CheerioAPI): Plugin.NovelItem[] {
+  private parseBookcase(
+    $: CheerioAPI,
+    status: NovelStatusFilter = '',
+  ): Plugin.NovelItem[] {
     const novels: Plugin.NovelItem[] = [];
     const seen = new Set<string>();
     $('a[href]').each((_, el) => {
@@ -824,6 +869,8 @@ class Wenku8Plugin implements Plugin.PluginBase {
         href.match(/\/book\/(\d+)\.htm/)?.[1];
       const name = $(el).text().trim();
       if (!aid || !name || seen.has(aid)) return;
+      // Each row shows the novel's status (连载中/已完结) in its last columns.
+      if (status && statusOf($(el).closest('tr').text()) !== status) return;
       seen.add(aid);
       novels.push({
         name,
@@ -1071,6 +1118,17 @@ class Wenku8Plugin implements Plugin.PluginBase {
         { label: '第3组书架', value: '3' },
         { label: '第4组书架', value: '4' },
         { label: '第5组书架', value: '5' },
+      ],
+      type: FilterTypes.Picker,
+    },
+    // Filters 分类 and 我的书架 alike, keeping their order.
+    status: {
+      label: '状态',
+      value: '',
+      options: [
+        { label: '全部', value: '' },
+        { label: '连载中', value: 'ongoing' },
+        { label: '已完结', value: 'completed' },
       ],
       type: FilterTypes.Picker,
     },
