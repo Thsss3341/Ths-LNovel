@@ -26,6 +26,11 @@ const statusOf = (text: string): NovelStatusFilter =>
 // With a status filter, a page can hold no matching novels; up to this many
 // pages are read for one load before giving up.
 const STATUS_PAGES_PER_LOAD = 8;
+// The site pages each loaded page of a status-filtered list covered, kept in
+// storage: the app may ask for a page again, and may not keep this plugin's
+// memory between calls.
+const STATUS_PAGES_KEY = 'statusPages';
+type StatusPages = { key: string; ranges: [number, number][] };
 // The page wenku8 redirects to when the session isn't logged in.
 const LOGIN_PAGE_MARK = 'name="password"';
 // Used when a 429 carries no Retry-After header.
@@ -590,7 +595,7 @@ class Wenku8Plugin implements Plugin.PluginBase {
   name = '轻小说文库';
   icon = 'src/cn/wenku8/icon.png';
   site = 'https://www.wenku8.net';
-  version = '1.6.0';
+  version = '1.6.1';
 
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://www.wenku8.net/' },
@@ -754,9 +759,6 @@ class Wenku8Plugin implements Plugin.PluginBase {
     return novels;
   }
 
-  /** Where the status-filtered list continues on the site (see popularNovels). */
-  private statusCursor?: { key: string; nextPage: number };
-
   async popularNovels(
     pageNo: number,
     {
@@ -799,21 +801,44 @@ class Wenku8Plugin implements Plugin.PluginBase {
     }
 
     // The status filter keeps the list's own order and drops the other
-    // novels. The app asks for pages 1, 2, 3...; each load continues on the
-    // site where the last one stopped and skips pages with no match.
+    // novels. Each loaded page covers the site pages after the previous
+    // one's, as many as it takes to find a match; asked for again, it reads
+    // the same site pages, so a repeated request never skips or repeats.
     const key = `${list}|${status}`;
-    if (pageNo === 1 || this.statusCursor?.key !== key) {
-      this.statusCursor = { key, nextPage: 1 };
+    let state: StatusPages = { key, ranges: [] };
+    try {
+      const saved: unknown = storage.get(STATUS_PAGES_KEY);
+      if (pageNo > 1 && (saved as StatusPages)?.key === key) {
+        state = saved as StatusPages;
+      }
+    } catch {
+      // Start the list again.
     }
-    const cursor = this.statusCursor;
-    for (let i = 0; i < STATUS_PAGES_PER_LOAD; i++) {
-      const page = cursor.nextPage++;
+    const known = state.ranges[pageNo - 1];
+    const previous = state.ranges[pageNo - 2];
+    const start = known
+      ? known[0]
+      : pageNo === 1
+        ? 1
+        : previous
+          ? previous[1] + 1
+          : pageNo; // the earlier pages' ranges are lost: a best guess
+    const last = known ? known[1] : start + STATUS_PAGES_PER_LOAD - 1;
+    const novels: Plugin.NovelItem[] = [];
+    let page = start;
+    for (; page <= last; page++) {
       const cards = this.parseCards(await this.fetchPage(listPage(page)), page);
-      if (!cards.length) return [];
-      const matches = cards.filter(card => card.status === status);
-      if (matches.length) return matches.map(card => card.novel);
+      if (!cards.length) break;
+      cards.forEach(card => {
+        if (card.status === status) novels.push(card.novel);
+      });
+      if (novels.length && !known) break;
     }
-    return [];
+    if (!known && novels.length) {
+      state.ranges[pageNo - 1] = [start, page];
+      storage.set(STATUS_PAGES_KEY, state);
+    }
+    return novels;
   }
 
   /**
